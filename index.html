@@ -185,15 +185,23 @@
     receberArquivos(imagens);
   });
 
-  function receberArquivos(arquivos){
+  async function receberArquivos(arquivos){
     var numero = numeroSanitizado();
     if (!numero){ avisarNumeroFaltando(); return; }
     var imagens = Array.from(arquivos).filter(function(a){
       return a.type.startsWith('image/');
     });
-    imagens.forEach(function(arquivo){
-      tratarNovaImagem(arquivo, numero);
-    });
+    if (imagens.length === 0) return;
+
+    // Mantem o numero associado a todas as imagens deste envio.
+    // Depois que todas terminarem de processar, limpa o campo para evitar reutilizacao acidental.
+    await Promise.all(imagens.map(function(arquivo){
+      return tratarNovaImagem(arquivo, numero);
+    }));
+
+    if (numeroSanitizado() === numero){
+      numeroInput.value = '';
+    }
   }
 
   function extensaoDoArquivo(arquivo){
