@@ -89,12 +89,13 @@
     <input type="text" id="numeroLead" placeholder="Ex: 5582991463995">
 
     <div id="drop" tabindex="0">Solte, cole ou clique aqui</div>
-    <input type="file" id="arquivo" multiple accept="image/*">
+    <input type="file" id="arquivo" multiple accept="image/*,video/*">
     <div id="status"></div>
     <div id="resultados"></div>
     <p class="rodape">Tudo acontece no seu navegador. Nenhuma foto e enviada pra fora.</p>
   </div>
 
+<script src="https://unpkg.com/@ffmpeg/ffmpeg@0.11.6/dist/ffmpeg.min.js"></script>
 <script>
   // ======================= CONFIGURACOES =======================
   var COR_LINHA = '255,255,255';   // cor das linhas finas (R,G,B)
@@ -188,14 +189,14 @@
   async function receberArquivos(arquivos){
     var numero = numeroSanitizado();
     if (!numero){ avisarNumeroFaltando(); return; }
-    var imagens = Array.from(arquivos).filter(function(a){
-      return a.type.startsWith('image/');
+    var selecionados = Array.from(arquivos).filter(function(a){
+      return a.type.startsWith('image/') || a.type.startsWith('video/');
     });
-    if (imagens.length === 0) return;
+    if (selecionados.length === 0) return;
 
-    // Mantem o numero associado a todas as imagens deste envio.
-    // Depois que todas terminarem de processar, limpa o campo para evitar reutilizacao acidental.
-    await Promise.all(imagens.map(function(arquivo){
+    // Mantem o numero associado a todos os arquivos deste envio.
+    await Promise.all(selecionados.map(function(arquivo){
+      if (arquivo.type.startsWith('video/')) return tratarNovoVideo(arquivo, numero);
       return tratarNovaImagem(arquivo, numero);
     }));
 
@@ -461,6 +462,133 @@
     linha.appendChild(info);
     resultadosEl.prepend(linha);
   }
+
+  // ======================= PROCESSAMENTO DE VIDEOS =======================
+  var ffmpegVideo = null;
+  var ffmpegCarregando = null;
+  var contadorVideoPorNumero = {};
+
+  async function obterFFmpeg(){
+    if (ffmpegVideo && ffmpegVideo.isLoaded()) return ffmpegVideo;
+    if (ffmpegCarregando) return ffmpegCarregando;
+    ffmpegCarregando = (async function(){
+      if (!window.FFmpeg || !window.FFmpeg.createFFmpeg) {
+        throw new Error('Nao foi possivel carregar o processador de video. Verifique sua conexao e tente novamente.');
+      }
+      var instancia = window.FFmpeg.createFFmpeg({
+        log: false,
+        corePath: 'https://unpkg.com/@ffmpeg/core@0.11.0/dist/ffmpeg-core.js'
+      });
+      await instancia.load();
+      ffmpegVideo = instancia;
+      return instancia;
+    })();
+    try { return await ffmpegCarregando; }
+    catch(erro){ ffmpegCarregando = null; throw erro; }
+  }
+
+  function proximoSufixoVideo(numero){
+    contadorVideoPorNumero[numero] = (contadorVideoPorNumero[numero] || 0) + 1;
+    var contador = contadorVideoPorNumero[numero];
+    return contador > 1 ? ('-' + contador) : '';
+  }
+
+  function criarOverlayVideo(largura, altura){
+    var canvas = document.createElement('canvas');
+    canvas.width = largura;
+    canvas.height = altura;
+    var ctx = canvas.getContext('2d');
+    aplicarMarcaDagua(ctx, largura, altura);
+    desenharRodape(ctx, largura, altura);
+    return new Promise(function(resolve, reject){
+      canvas.toBlob(function(blob){
+        if (blob) resolve(blob);
+        else reject(new Error('Nao foi possivel criar a camada da marca d\'agua.'));
+      }, 'image/png');
+    });
+  }
+
+  function dimensoesDoVideo(video){
+    var largura = video.videoWidth || 1280;
+    var altura = video.videoHeight || 720;
+    // Limita a resolucao de processamento para reduzir o consumo de memoria,
+    // preservando a proporcao e evitando dimensoes impares no H.264.
+    var escala = Math.min(1, 1920 / Math.max(largura, altura));
+    largura = Math.max(2, Math.floor(largura * escala / 2) * 2);
+    altura = Math.max(2, Math.floor(altura * escala / 2) * 2);
+    return { largura: largura, altura: altura };
+  }
+
+  function lerDimensoesVideo(arquivo){
+    return new Promise(function(resolve, reject){
+      var url = URL.createObjectURL(arquivo);
+      var video = document.createElement('video');
+      video.preload = 'metadata';
+      video.muted = true;
+      video.onloadedmetadata = function(){
+        var dims = dimensoesDoVideo(video);
+        URL.revokeObjectURL(url);
+        resolve(dims);
+      };
+      video.onerror = function(){
+        URL.revokeObjectURL(url);
+        reject(new Error('Nao foi possivel ler este video. Tente um MP4, MOV ou outro formato comum.'));
+      };
+      video.src = url;
+    });
+  }
+
+  async function tratarNovoVideo(arquivo, numero){
+    var sufixo = proximoSufixoVideo(numero);
+    var nomeSaida = numero + sufixo + '-protegido.mp4';
+    statusEl.classList.remove('erro');
+    statusEl.textContent = 'Preparando video para aplicar a marca d\'agua...';
+    try{
+      var dims = await lerDimensoesVideo(arquivo);
+      var overlayBlob = await criarOverlayVideo(dims.largura, dims.altura);
+      var overlayBytes = new Uint8Array(await overlayBlob.arrayBuffer());
+      var ffmpeg = await obterFFmpeg();
+
+      var extensao = (arquivo.name.split('.').pop() || 'mp4').toLowerCase().replace(/[^a-z0-9]/g, '');
+      var nomeEntrada = 'entrada.' + (extensao || 'mp4');
+      var nomeOverlay = 'marca.png';
+      var nomeTemporario = 'saida.mp4';
+
+      statusEl.textContent = 'Aplicando marca d\'agua e convertendo para MP4...';
+      ffmpeg.FS('writeFile', nomeEntrada, await window.FFmpeg.fetchFile(arquivo));
+      ffmpeg.FS('writeFile', nomeOverlay, overlayBytes);
+      await ffmpeg.run(
+        '-i', nomeEntrada,
+        '-i', nomeOverlay,
+        '-filter_complex', '[0:v]scale=' + dims.largura + ':' + dims.altura + '[base];[base][1:v]overlay=0:0:format=auto[video]',
+        '-map', '[video]',
+        '-map', '0:a?',
+        '-c:v', 'libx264',
+        '-preset', 'ultrafast',
+        '-crf', '23',
+        '-pix_fmt', 'yuv420p',
+        '-c:a', 'aac',
+        '-b:a', '128k',
+        '-movflags', '+faststart',
+        '-shortest',
+        nomeTemporario
+      );
+
+      var dados = ffmpeg.FS('readFile', nomeTemporario);
+      var blob = new Blob([dados.buffer], {type:'video/mp4'});
+      baixar(blob, nomeSaida);
+      statusEl.textContent = 'Video protegido em MP4 e baixado com sucesso!';
+      [nomeEntrada, nomeOverlay, nomeTemporario].forEach(function(nome){
+        try{ ffmpeg.FS('unlink', nome); }catch(e){}
+      });
+    } catch(erro){
+      console.error(erro);
+      statusEl.textContent = 'Erro ao proteger o video: ' + (erro.message || 'falha no processamento');
+      statusEl.classList.add('erro');
+    }
+  }
+  // =======================================================================
+
 </script>
 </body>
 </html>
